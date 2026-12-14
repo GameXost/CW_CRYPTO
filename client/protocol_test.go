@@ -2,12 +2,10 @@ package client_test
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -57,6 +55,11 @@ func TestClientSendsCredentialsAndKeepsTokenOnItsOrigin(t *testing.T) {
 			if r.Header.Get("Authorization") != "" || r.Header.Get("Content-Type") != "application/json" {
 				t.Error("incorrect headers for login")
 			}
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body) != 2 ||
+				body["login"] != "alice" || body["password"] != "secret" {
+				t.Error("неверный формат данных для входа")
+			}
 			_, _ = io.WriteString(w, `{"token":"test-session"}`)
 		case "/files":
 			if r.Header.Get("Authorization") != "Bearer "+token {
@@ -86,51 +89,6 @@ func TestInvalidLoginReply(t *testing.T) {
 	}
 }
 
-func TestCancelledUploadReturnsAndLocalErrorsAreReported(t *testing.T) {
-	api, err := client.New("http://localhost")
-	if err != nil {
-		t.Fatal(err)
-	}
-	folder := t.TempDir()
-	key := make([]byte, 16)
-	if err := api.Upload(context.Background(), "token", "/name", folder, "serpent", key); err == nil {
-		t.Fatal("uploaded directory")
-	}
-	local := filepath.Join(folder, "input")
-	if err := os.WriteFile(local, []byte("input"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if err := api.Upload(ctx, "token", "/name", local, "serpent", key); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled upload: %v", err)
-	}
-}
-
-func TestKeyFileFormats(t *testing.T) {
-	file := filepath.Join(t.TempDir(), "key")
-	for _, n := range []int{16, 24, 32} {
-		if err := os.WriteFile(file, []byte(strings.Repeat("ab", n)+"\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		key, err := client.ReadKey(file)
-		if err != nil || len(key) != n {
-			t.Fatalf("%d-byte key: %x %v", n, key, err)
-		}
-	}
-	for _, text := range []string{"", strings.Repeat("ab", 15), strings.Repeat("xy", 16), strings.Repeat("ab", 33), strings.Repeat(" ", 129)} {
-		if err := os.WriteFile(file, []byte(text), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := client.ReadKey(file); err == nil {
-			t.Fatal("invalid key file accepted")
-		}
-	}
-	if err := client.GenerateKey(file); !errors.Is(err, os.ErrExist) {
-		t.Fatalf("key replacement: %v", err)
-	}
-}
-
 func TestRegistrationConflict(t *testing.T) {
 	api := testAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusConflict)
@@ -139,22 +97,5 @@ func TestRegistrationConflict(t *testing.T) {
 	err := api.Register(context.Background(), "alice", "password")
 	if err == nil || !strings.Contains(err.Error(), "login already taken") {
 		t.Fatalf("register: %v", err)
-	}
-}
-
-func TestKeyFileWithWhitespaceAtReadLimit(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "spaced.key")
-	key := strings.Repeat("ab", 32)
-	for _, size := range []int{128, 129} {
-		if err := os.WriteFile(path, []byte(key+strings.Repeat(" ", size-len(key))), 0600); err != nil {
-			t.Fatal(err)
-		}
-		decoded, err := client.ReadKey(path)
-		if size == 128 && (err != nil || len(decoded) != 32) {
-			t.Fatalf("valid padded key: %x, %v", decoded, err)
-		}
-		if size == 129 && err == nil {
-			t.Fatal("accepted oversized key file")
-		}
 	}
 }

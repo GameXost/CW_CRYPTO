@@ -12,12 +12,14 @@ import (
 	"cryp/coursework/internal/atomicfile"
 )
 
-// GenerateKey saves a random 128-bit key in hex.
-func GenerateKey(path string) error {
-	var key [16]byte
-	rand.Read(key[:])
+func GenerateKey(path string, bits int) error {
+	if bits != 128 && bits != 192 && bits != 256 {
+		return errors.New("длина ключа должна быть 128, 192 или 256 бит")
+	}
+	key := make([]byte, bits/8)
+	rand.Read(key)
 	return atomicfile.WriteNew(path, func(dst io.Writer) error {
-		_, err := fmt.Fprintln(dst, hex.EncodeToString(key[:]))
+		_, err := fmt.Fprintln(dst, hex.EncodeToString(key))
 		return err
 	})
 }

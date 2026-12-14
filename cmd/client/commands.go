@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"cryp/coursework/client"
+	"cryp/coursework/envelope"
 )
 
 var fileCommands = map[string]func(*shell) error{
@@ -36,7 +37,7 @@ func (s *shell) generateKey() error {
 	if err != nil {
 		return err
 	}
-	if err := client.GenerateKey(fields[0]); err != nil {
+	if err := client.GenerateKey(fields[0], 128); err != nil {
 		return err
 	}
 	fmt.Fprintln(s.output, "Ключ сохранён.")
@@ -124,7 +125,7 @@ func (s *shell) upload() error {
 	}
 	local, remote, algorithm := fields[0], fields[1], strings.ToLower(strings.TrimSpace(fields[2]))
 	s.transfer("put", fields[3], func(ctx context.Context, token string, key []byte) (string, error) {
-		return "Файл зашифрован и загружен.", s.api.Upload(ctx, token, remote, local, algorithm, key)
+		return "Файл зашифрован и загружен.", s.api.Upload(ctx, token, remote, local, algorithm, envelope.ModeCTR, key)
 	})
 	return nil
 }
