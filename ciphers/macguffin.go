@@ -20,7 +20,9 @@ func newMacGuffin(key []byte) *macGuffin {
 	return c
 }
 
-func (*macGuffin) BlockSize() int { return 8 }
+const MacGuffinBlockSize = 8
+
+func (*macGuffin) BlockSize() int { return MacGuffinBlockSize }
 
 func macWords(src []byte) (words [4]uint16) {
 	for i := range words {
@@ -57,7 +59,7 @@ func (c *macGuffin) Decrypt(dst, src []byte) {
 	putMacWords(dst, s)
 }
 
-// macRound combines eight S-box outputs into a 16-bit word.
+// обрабатываем S-блоки попарно через общую таблицу
 func macRound(a, b, c uint16) uint16 {
 	var result uint16
 	for _, group := range macMasks {
@@ -67,7 +69,7 @@ func macRound(a, b, c uint16) uint16 {
 	return result
 }
 
-// inputMasks selects input and output bits for one S-box pair.
+// маски выделяют входные биты и результат пары S-блоков
 type inputMasks struct{ a, b, c, output uint16 }
 
 var macMasks = buildMacMasks()

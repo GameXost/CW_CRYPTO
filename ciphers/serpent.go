@@ -5,22 +5,10 @@ import (
 	"math/bits"
 )
 
-// serpentState holds a block as four 32-bit bit planes.
 type serpentState [4]uint32
 
 type serpent struct {
 	keys [33]serpentState
-}
-
-var serpentBoxes = [8][16]uint8{
-	{3, 8, 15, 1, 10, 6, 5, 11, 14, 13, 4, 2, 7, 0, 9, 12},
-	{15, 12, 2, 7, 9, 0, 5, 10, 1, 11, 14, 8, 6, 13, 3, 4},
-	{8, 6, 7, 9, 3, 12, 10, 15, 13, 1, 14, 4, 0, 11, 5, 2},
-	{0, 15, 11, 8, 12, 9, 6, 3, 13, 1, 2, 4, 10, 7, 5, 14},
-	{1, 15, 8, 3, 12, 0, 11, 6, 2, 5, 4, 10, 9, 14, 7, 13},
-	{15, 5, 2, 11, 4, 10, 9, 12, 0, 3, 14, 8, 13, 6, 7, 1},
-	{7, 2, 12, 5, 8, 4, 6, 11, 14, 9, 1, 15, 13, 3, 10, 0},
-	{1, 13, 15, 0, 14, 8, 2, 11, 7, 4, 12, 10, 9, 3, 5, 6},
 }
 
 var serpentInvBoxes = inverseBoxes(serpentBoxes)
@@ -57,7 +45,7 @@ func newSerpent(key []byte) *serpent {
 	return c
 }
 
-// substitute applies one S-box to 32 lanes in parallel.
+// на одной битовой позиции четырёх слов лежит один вход S-блока
 func substitute(s serpentState, box *[16]uint8) serpentState {
 	low := [4]uint32{^s[0] & ^s[1], s[0] & ^s[1], ^s[0] & s[1], s[0] & s[1]}
 	high := [4]uint32{^s[2] & ^s[3], s[2] & ^s[3], ^s[2] & s[3], s[2] & s[3]}
@@ -119,7 +107,9 @@ func (s serpentState) store(dst []byte) {
 	}
 }
 
-func (*serpent) BlockSize() int { return 16 }
+const SerpentBlockSize = 16
+
+func (*serpent) BlockSize() int { return SerpentBlockSize }
 
 func (c *serpent) Encrypt(dst, src []byte) {
 	s := serpentWords(src)
@@ -141,4 +131,15 @@ func (c *serpent) Decrypt(dst, src []byte) {
 		s = substitute(s, &serpentInvBoxes[i%8]).xor(c.keys[i])
 	}
 	s.store(dst)
+}
+
+var serpentBoxes = [8][16]uint8{
+	{3, 8, 15, 1, 10, 6, 5, 11, 14, 13, 4, 2, 7, 0, 9, 12},
+	{15, 12, 2, 7, 9, 0, 5, 10, 1, 11, 14, 8, 6, 13, 3, 4},
+	{8, 6, 7, 9, 3, 12, 10, 15, 13, 1, 14, 4, 0, 11, 5, 2},
+	{0, 15, 11, 8, 12, 9, 6, 3, 13, 1, 2, 4, 10, 7, 5, 14},
+	{1, 15, 8, 3, 12, 0, 11, 6, 2, 5, 4, 10, 9, 14, 7, 13},
+	{15, 5, 2, 11, 4, 10, 9, 12, 0, 3, 14, 8, 13, 6, 7, 1},
+	{7, 2, 12, 5, 8, 4, 6, 11, 14, 9, 1, 15, 13, 3, 10, 0},
+	{1, 13, 15, 0, 14, 8, 2, 11, 7, 4, 12, 10, 9, 3, 5, 6},
 }

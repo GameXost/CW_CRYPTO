@@ -10,20 +10,28 @@ const (
 	Serpent   = "serpent"
 )
 
-// New constructs a block cipher for the given algorithm and key.
-func New(name string, key []byte) (cipher.Block, error) {
+func CheckKeySize(name string, size int) error {
 	switch name {
 	case MacGuffin:
-		if len(key) != 16 {
-			return nil, fmt.Errorf("MacGuffin requires a 16-byte key, got %d", len(key))
+		if size != 16 {
+			return fmt.Errorf("для MacGuffin нужен ключ на 128 бит, получено %d", size*8)
 		}
-		return newMacGuffin(key), nil
 	case Serpent:
-		if len(key) != 16 && len(key) != 24 && len(key) != 32 {
-			return nil, fmt.Errorf("Serpent requires a 16-, 24- or 32-byte key, got %d", len(key))
+		if size != 16 && size != 24 && size != 32 {
+			return fmt.Errorf("для Serpent нужен ключ на 128, 192 или 256 бит, получено %d", size*8)
 		}
-		return newSerpent(key), nil
 	default:
-		return nil, fmt.Errorf("unknown block cipher %q", name)
+		return fmt.Errorf("неизвестный шифр %q", name)
 	}
+	return nil
+}
+
+func New(name string, key []byte) (cipher.Block, error) {
+	if err := CheckKeySize(name, len(key)); err != nil {
+		return nil, err
+	}
+	if name == MacGuffin {
+		return newMacGuffin(key), nil
+	}
+	return newSerpent(key), nil
 }
