@@ -2,6 +2,7 @@ package envelope_test
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -14,7 +15,7 @@ import (
 func encrypt(t *testing.T, plain []byte, algorithm string, key []byte) []byte {
 	t.Helper()
 	var sealed bytes.Buffer
-	if err := envelope.Seal(&sealed, bytes.NewReader(plain), algorithm, key); err != nil {
+	if err := envelope.Seal(&sealed, bytes.NewReader(plain), algorithm, "ctr", key); err != nil {
 		t.Fatal(err)
 	}
 	return sealed.Bytes()
@@ -44,6 +45,22 @@ func TestRoundTrip(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestOpenFileFromBeforeModeSelection(t *testing.T) {
+	// контейнер из версии до появления выбора режима
+	const fixture = "4b504631026028db182200ea6cadb1c174b4dcccfb99fd3fdd68860588526d6fc2a3d65a5430d4233a25a75b6421fa1bcf8bb70414bde44abd59069de7a7d3337b9cc1664e4c15fe9612311ce80c4fa95ed8c332"
+	file, err := hex.DecodeString(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := envelope.Open(&output, bytes.NewReader(file), make([]byte, 16)); err != nil {
+		t.Fatal(err)
+	}
+	if output.String() != "Legacy CTR: \x00\xff\n" {
+		t.Fatalf("restored %q", output.Bytes())
 	}
 }
 
@@ -95,7 +112,7 @@ func TestRejectsInvalidParameters(t *testing.T) {
 		{"macguffin", 32}, {"serpent", 15}, {"serpent", 0}, {"unknown", 16},
 	} {
 		var dst bytes.Buffer
-		err := envelope.Seal(&dst, bytes.NewReader(nil), tc.name, make([]byte, tc.size))
+		err := envelope.Seal(&dst, bytes.NewReader(nil), tc.name, "ctr", make([]byte, tc.size))
 		if err == nil || dst.Len() != 0 {
 			t.Fatalf("algorithm %s and key size %d: err=%v, output=%d", tc.name, tc.size, err, dst.Len())
 		}
@@ -103,15 +120,23 @@ func TestRejectsInvalidParameters(t *testing.T) {
 }
 
 func TestSourceErrorDoesNotProduceValidEnvelope(t *testing.T) {
-	sourceError := errors.New("source read failed")
-	src := io.MultiReader(bytes.NewReader([]byte("partial input")), iotest.ErrReader(sourceError))
-	var dst bytes.Buffer
 	key := make([]byte, 16)
-	if err := envelope.Seal(&dst, src, "macguffin", key); !errors.Is(err, sourceError) {
-		t.Fatal(err)
-	}
-	if err := envelope.Open(io.Discard, bytes.NewReader(dst.Bytes()), key); err == nil {
-		t.Fatal("partial file passed authentication")
+	for _, mode := range []string{"ctr", "cfb", "ofb", "cbc", "pcbc"} {
+		t.Run(mode, func(t *testing.T) {
+			for _, cause := range []error{errors.New("source read failed"), io.ErrUnexpectedEOF} {
+				for _, n := range []int{0, 1, 7, 8, 9, 4095, 4096, 4097} {
+					src := io.MultiReader(bytes.NewReader(make([]byte, n)), iotest.ErrReader(cause))
+					var dst bytes.Buffer
+					err := envelope.Seal(&dst, src, "macguffin", mode, key)
+					if !errors.Is(err, cause) {
+						t.Fatalf("after %d bytes got %v, want %v", n, err, cause)
+					}
+					if err := envelope.Open(io.Discard, bytes.NewReader(dst.Bytes()), key); err == nil {
+						t.Fatalf("partial file (%d bytes) passed authentication", n)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -142,7 +167,7 @@ func TestShortWrites(t *testing.T) {
 	key := make([]byte, 16)
 	input := []byte("test payload")
 	for _, limit := range []int{2, 38, envelope.Overhead + len(input) - 1} {
-		err := envelope.Seal(&shortWriter{limit}, bytes.NewReader(input), "serpent", key)
+		err := envelope.Seal(&shortWriter{limit}, bytes.NewReader(input), "serpent", "ctr", key)
 		if !errors.Is(err, io.ErrShortWrite) {
 			t.Fatalf("limit %d: expected short write, got %v", limit, err)
 		}
@@ -159,7 +184,7 @@ func TestRejectsUnsupportedWireHeaders(t *testing.T) {
 	if string(file[:5]) != "KPF1\x02" {
 		t.Fatalf("unexpected Serpent wire header %x", file[:5])
 	}
-	for _, prefix := range []string{"KPF2\x02", "KPF1\x00", "KPF1\x03", "KPF1\xff"} {
+	for _, prefix := range []string{"KPF3\x02", "KPF1\x00", "KPF1\x03", "KPF1\xff"} {
 		broken := bytes.Clone(file)
 		copy(broken, prefix)
 		if err := envelope.Open(io.Discard, bytes.NewReader(broken), key); !errors.Is(err, envelope.ErrFormat) {

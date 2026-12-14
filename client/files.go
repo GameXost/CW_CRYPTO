@@ -30,7 +30,7 @@ func (a *API) Upload(ctx context.Context, token, remote, local, algorithm string
 	reader, writer := io.Pipe()
 	finished := make(chan error)
 	go func() {
-		err := envelope.Seal(writer, src, algorithm, key)
+		err := envelope.Seal(writer, src, algorithm, envelope.ModeCTR, key)
 		writer.CloseWithError(err)
 		finished <- err
 	}()
