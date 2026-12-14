@@ -13,7 +13,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"cryp/coursework/internal/protocol"
 )
+
+var ErrSessionExpired = errors.New("сессия недействительна")
 
 type API struct {
 	base string
@@ -75,6 +79,9 @@ func (a *API) request(ctx context.Context, method, route, token, contentType str
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
+	if method == http.MethodPut {
+		req.Header.Set("Expect", "100-continue")
+	}
 	resp, err := a.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -83,7 +90,10 @@ func (a *API) request(ctx context.Context, method, route, token, contentType str
 		return resp, nil
 	}
 	defer resp.Body.Close()
-	var detail struct{ Error string }
+	if resp.StatusCode == http.StatusUnauthorized && token != "" {
+		return nil, fmt.Errorf("HTTP %d: %w", resp.StatusCode, ErrSessionExpired)
+	}
+	var detail protocol.ErrorResponse
 	_ = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&detail)
 	if detail.Error == "" {
 		detail.Error = http.StatusText(resp.StatusCode)
@@ -91,13 +101,8 @@ func (a *API) request(ctx context.Context, method, route, token, contentType str
 	return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, detail.Error)
 }
 
-type credentials struct {
-	Login    string `json:"login"`
-	Password string `json:"password"`
-}
-
 func (a *API) credentials(ctx context.Context, route, login, password string) (*http.Response, error) {
-	body, err := json.Marshal(credentials{login, password})
+	body, err := json.Marshal(protocol.Credentials{Login: login, Password: password})
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +123,7 @@ func (a *API) Login(ctx context.Context, login, password string) (string, error)
 		return "", err
 	}
 	defer resp.Body.Close()
-	var result struct{ Token string }
+	var result protocol.LoginResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&result); err != nil {
 		return "", err
 	}
@@ -128,10 +133,7 @@ func (a *API) Login(ctx context.Context, login, password string) (string, error)
 	return result.Token, nil
 }
 
-type File struct {
-	Path string `json:"path"`
-	Size int64  `json:"size"`
-}
+type File = protocol.File
 
 func (a *API) List(ctx context.Context, token string) ([]File, error) {
 	resp, err := a.request(ctx, http.MethodGet, "/files", token, "", nil)
