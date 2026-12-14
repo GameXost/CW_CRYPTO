@@ -1,50 +1,43 @@
 package server
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
 	"log"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
+
+	"cryp/coursework/internal/protocol"
+	"cryp/coursework/server/internal/domain"
+	"cryp/coursework/server/internal/service"
+	"cryp/coursework/server/internal/store"
 )
 
-const (
-	maxCredentialsBytes = 8 << 10
-	maxUploadBytes      = 1 << 30
-)
+const maxCredentialsBytes = 8 << 10
 
-type api struct {
-	accounts      accounts
-	sessions      sessions
-	files         fileStore
+type FileInfo = protocol.File
+
+type implementation struct {
+	service       *service.Service
 	passwordSlots chan struct{}
 }
 
-// New opens the file store and creates the HTTP handler.
 func New(dataDir string) (http.Handler, error) {
-	accountDir := filepath.Join(dataDir, "accounts")
-	if err := os.MkdirAll(accountDir, 0700); err != nil {
+	disk, err := store.New(dataDir)
+	if err != nil {
 		return nil, err
 	}
-	api := &api{
-		accounts:      accounts{dir: accountDir},
-		sessions:      sessions{tokens: make(map[[sha256.Size]byte]session)},
-		files:         fileStore{root: filepath.Join(dataDir, "files")},
-		passwordSlots: make(chan struct{}, 4),
-	}
+	i := &implementation{service: service.New(disk, protocol.MaxUploadBytes), passwordSlots: make(chan struct{}, 4)}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /register", api.withCredentials(api.register))
-	mux.HandleFunc("POST /login", api.withCredentials(api.login))
-	mux.HandleFunc("GET /files", api.authorized(api.list))
-	mux.HandleFunc("PUT /file", api.file(api.upload))
-	mux.HandleFunc("GET /file", api.file(api.download))
-	mux.HandleFunc("DELETE /file", api.file(api.remove))
+	mux.HandleFunc("POST /register", i.withCredentials(i.register))
+	mux.HandleFunc("POST /login", i.withCredentials(i.login))
+	mux.HandleFunc("GET /files", i.list)
+	mux.HandleFunc("PUT /file", i.upload)
+	mux.HandleFunc("GET /file", i.download)
+	mux.HandleFunc("DELETE /file", i.remove)
 	return mux, nil
 }
 
@@ -56,17 +49,24 @@ func writeJSON(w http.ResponseWriter, status int, response any) {
 }
 
 func reject(w http.ResponseWriter, status int, message string) {
-	writeJSON(w, status, map[string]string{"error": message})
+	writeJSON(w, status, protocol.ErrorResponse{Error: message})
 }
 
-func storageError(w http.ResponseWriter, err error) {
+func writeError(w http.ResponseWriter, err error) {
 	var tooLarge *http.MaxBytesError
 	switch {
+	case errors.Is(err, service.ErrUnauthorized):
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		reject(w, http.StatusUnauthorized, service.ErrUnauthorized.Error())
+	case errors.Is(err, service.ErrInvalidCredentials):
+		reject(w, http.StatusUnauthorized, service.ErrInvalidCredentials.Error())
+	case errors.Is(err, service.ErrInvalidPath), errors.Is(err, service.ErrMalformedCredentials):
+		reject(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, fs.ErrExist):
 		reject(w, http.StatusConflict, "already exists")
 	case errors.Is(err, fs.ErrNotExist):
 		reject(w, http.StatusNotFound, "file not found")
-	case errors.As(err, &tooLarge):
+	case errors.Is(err, service.ErrFileTooLarge), errors.As(err, &tooLarge):
 		reject(w, http.StatusRequestEntityTooLarge, "request too large")
 	default:
 		log.Printf("storage error: %v", err)
@@ -74,10 +74,9 @@ func storageError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (a *api) withCredentials(next func(http.ResponseWriter, credentials)) http.HandlerFunc {
+func (i *implementation) withCredentials(next func(http.ResponseWriter, protocol.Credentials)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, maxCredentialsBytes)
-		body, err := io.ReadAll(r.Body)
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCredentialsBytes))
 		if err != nil {
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
@@ -87,14 +86,14 @@ func (a *api) withCredentials(next func(http.ResponseWriter, credentials)) http.
 			}
 			return
 		}
-		var c credentials
-		if err := json.Unmarshal(body, &c); err != nil || !c.valid() {
-			reject(w, http.StatusBadRequest, "provide a login (up to 128 bytes) and password (up to 1024 bytes)")
+		var c protocol.Credentials
+		if err := json.Unmarshal(body, &c); err != nil {
+			writeError(w, service.ErrMalformedCredentials)
 			return
 		}
 		select {
-		case a.passwordSlots <- struct{}{}:
-			defer func() { <-a.passwordSlots }()
+		case i.passwordSlots <- struct{}{}:
+			defer func() { <-i.passwordSlots }()
 		default:
 			reject(w, http.StatusTooManyRequests, "authentication busy; retry shortly")
 			return
@@ -103,86 +102,74 @@ func (a *api) withCredentials(next func(http.ResponseWriter, credentials)) http.
 	}
 }
 
-func (a *api) register(w http.ResponseWriter, c credentials) {
-	if err := a.accounts.register(c); err != nil {
-		storageError(w, err)
+func (i *implementation) register(w http.ResponseWriter, c protocol.Credentials) {
+	if err := i.service.Register(c.Login, c.Password); err != nil {
+		writeError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusCreated)
 }
 
-func (a *api) login(w http.ResponseWriter, c credentials) {
-	err := a.accounts.verify(c)
-	if errors.Is(err, errInvalidCredentials) {
-		reject(w, http.StatusUnauthorized, errInvalidCredentials.Error())
-		return
-	}
+func (i *implementation) login(w http.ResponseWriter, c protocol.Credentials) {
+	token, err := i.service.Login(c.Login, c.Password)
 	if err != nil {
-		storageError(w, err)
+		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"token": a.sessions.issue(diskID(c.Login))})
+	writeJSON(w, http.StatusOK, protocol.LoginResponse{Token: token})
 }
 
-func (a *api) authorized(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		scheme, token, hasToken := strings.Cut(r.Header.Get("Authorization"), " ")
-		if hasToken && strings.EqualFold(scheme, "Bearer") {
-			if userID, ok := a.sessions.lookup(token); ok {
-				next(w, r, userID)
-				return
-			}
-		}
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		reject(w, http.StatusUnauthorized, "valid bearer token required")
+func bearerToken(r *http.Request) string {
+	scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return ""
 	}
+	return token
 }
 
-func (a *api) list(w http.ResponseWriter, _ *http.Request, userID string) {
-	files, err := a.files.list(userID)
+func filePath(r *http.Request) string {
+	paths := r.URL.Query()["path"]
+	if len(paths) != 1 {
+		return ""
+	}
+	return paths[0]
+}
+
+func (i *implementation) list(w http.ResponseWriter, r *http.Request) {
+	files, err := i.service.List(bearerToken(r))
 	if err != nil {
-		storageError(w, err)
+		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, files)
-}
-
-func (a *api) file(next func(http.ResponseWriter, *http.Request, string, string)) http.HandlerFunc {
-	return a.authorized(func(w http.ResponseWriter, r *http.Request, userID string) {
-		paths := r.URL.Query()["path"]
-		if len(paths) != 1 || !validPath(paths[0]) {
-			reject(w, http.StatusBadRequest, "provide one absolute file path such as /docs/file.txt")
-			return
-		}
-		next(w, r, userID, paths[0])
-	})
-}
-
-func (a *api) upload(w http.ResponseWriter, r *http.Request, userID, name string) {
-	if r.ContentLength > maxUploadBytes {
-		reject(w, http.StatusRequestEntityTooLarge, "file too large")
-		return
+	response := make([]FileInfo, len(files))
+	for n, file := range files {
+		response[n] = FileInfo(file)
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
-	if err := a.files.put(userID, name, r.Body); err != nil {
-		storageError(w, err)
+	writeJSON(w, http.StatusOK, response)
+}
+
+func (i *implementation) upload(w http.ResponseWriter, r *http.Request) {
+	file := domain.File{Path: filePath(r), Size: r.ContentLength}
+	body := http.MaxBytesReader(w, r.Body, protocol.MaxUploadBytes)
+	if err := i.service.Upload(bearerToken(r), file, body); err != nil {
+		writeError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusCreated)
 }
 
-func (a *api) remove(w http.ResponseWriter, _ *http.Request, userID, name string) {
-	if err := a.files.remove(userID, name); err != nil {
-		storageError(w, err)
+func (i *implementation) remove(w http.ResponseWriter, r *http.Request) {
+	if err := i.service.Delete(bearerToken(r), filePath(r)); err != nil {
+		writeError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (a *api) download(w http.ResponseWriter, r *http.Request, userID, name string) {
-	f, meta, err := a.files.open(userID, name)
+func (i *implementation) download(w http.ResponseWriter, r *http.Request) {
+	f, meta, err := i.service.Download(bearerToken(r), filePath(r))
 	if err != nil {
-		storageError(w, err)
+		writeError(w, err)
 		return
 	}
 	defer f.Close()

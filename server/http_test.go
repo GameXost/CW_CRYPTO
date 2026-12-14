@@ -2,8 +2,10 @@ package server
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,9 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"cryp/coursework/internal/protocol"
+	"cryp/coursework/server/internal/domain"
 )
 
 type testAPI struct {
@@ -46,7 +51,7 @@ func status(t *testing.T, w *httptest.ResponseRecorder, want int) {
 }
 
 func credentialsBody(name string) io.Reader {
-	data, _ := json.Marshal(credentials{Login: name, Password: "tестовый-password"})
+	data, _ := json.Marshal(protocol.Credentials{Login: name, Password: "tестовый-password"})
 	return bytes.NewReader(data)
 }
 
@@ -54,7 +59,7 @@ func (api testAPI) login(t *testing.T, name string) string {
 	t.Helper()
 	response := api.call("POST", "/login", "", credentialsBody(name))
 	status(t, response, http.StatusOK)
-	var result struct{ Token string }
+	var result protocol.LoginResponse
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || result.Token == "" {
 		t.Fatalf("token missing (%v)", err)
 	}
@@ -67,6 +72,16 @@ func (api testAPI) register(t *testing.T, name string) string {
 	return api.login(t, name)
 }
 
+func TestFileRoutesRequireAuthentication(t *testing.T) {
+	api := openAPI(t, t.TempDir())
+	const route = "/file?path=/demo"
+	for _, tc := range []struct{ method, route string }{
+		{"GET", "/files"}, {"GET", route}, {"DELETE", route}, {"PUT", route},
+	} {
+		status(t, api.call(tc.method, tc.route, "", nil), 401)
+	}
+}
+
 func TestFilesBelongToUserAndSurviveRestart(t *testing.T) {
 	dir := t.TempDir()
 	api := openAPI(t, dir)
@@ -77,11 +92,6 @@ func TestFilesBelongToUserAndSurviveRestart(t *testing.T) {
 	payload := []byte{0, 1, 42, 0xff, '\n'}
 	status(t, api.call("PUT", route, token, bytes.NewReader(payload)), 201)
 	status(t, api.call("PUT", route, token, strings.NewReader("different")), 409)
-	for _, tc := range []struct{ method, route string }{
-		{"GET", "/files"}, {"GET", route}, {"DELETE", route}, {"PUT", route},
-	} {
-		status(t, api.call(tc.method, tc.route, "", nil), 401)
-	}
 	status(t, api.call("GET", route, other, nil), 404)
 	status(t, api.call("DELETE", route, other, nil), 404)
 	if got := api.call("GET", "/files", other, nil).Body.String(); strings.TrimSpace(got) != "[]" {
@@ -93,9 +103,9 @@ func TestFilesBelongToUserAndSurviveRestart(t *testing.T) {
 	token = restarted.login(t, "alice")
 	list := restarted.call("GET", "/files", token, nil)
 	status(t, list, 200)
-	var files []FileInfo
+	var files []protocol.File
 	if err := json.Unmarshal(list.Body.Bytes(), &files); err != nil || len(files) != 1 ||
-		files[0] != (FileInfo{Path: filename, Size: int64(len(payload))}) {
+		files[0] != (protocol.File{Path: filename, Size: int64(len(payload))}) {
 		t.Fatalf("unexpected file list %q (%v)", list.Body.String(), err)
 	}
 	download := restarted.call("GET", route, token, nil)
@@ -107,11 +117,21 @@ func TestFilesBelongToUserAndSurviveRestart(t *testing.T) {
 	status(t, restarted.call("GET", route, token, nil), 404)
 }
 
-func TestAccountRecordsAndConcurrentRegistration(t *testing.T) {
-	dir := t.TempDir()
-	api := openAPI(t, dir)
-	status(t, api.call("POST", "/login", "", strings.NewReader(`{"login":"alice","password":"wrong"}`)), 401)
-	status(t, api.call("POST", "/register", "", strings.NewReader(strings.Repeat("a", maxCredentialsBytes+1))), 413)
+func TestUnknownLoginAndWrongPasswordGiveSameResponse(t *testing.T) {
+	api := openAPI(t, t.TempDir())
+	const wrong = `{"login":"alice","password":"wrong"}`
+	unknownUser := api.call("POST", "/login", "", strings.NewReader(wrong))
+	status(t, unknownUser, 401)
+	status(t, api.call("POST", "/register", "", credentialsBody("alice")), 201)
+	wrongPassword := api.call("POST", "/login", "", strings.NewReader(wrong))
+	status(t, wrongPassword, 401)
+	if unknownUser.Body.String() != wrongPassword.Body.String() {
+		t.Error("ответы различаются для неизвестного логина и неверного пароля")
+	}
+}
+
+func TestConcurrentRegistration(t *testing.T) {
+	api := openAPI(t, t.TempDir())
 	results := make(chan int, 2)
 	for range 2 {
 		go func() { results <- api.call("POST", "/register", "", credentialsBody("alice")).Code }()
@@ -121,16 +141,21 @@ func TestAccountRecordsAndConcurrentRegistration(t *testing.T) {
 	if codes[0] != 201 || codes[1] != 409 {
 		t.Fatalf("competing registrations: %v", codes)
 	}
-	status(t, api.call("POST", "/login", "", strings.NewReader(`{"login":"alice","password":"wrong"}`)), 401)
+}
+
+func TestEqualPasswordsUseDifferentSalts(t *testing.T) {
+	dir := t.TempDir()
+	api := openAPI(t, dir)
+	status(t, api.call("POST", "/register", "", credentialsBody("alice")), 201)
 	status(t, api.call("POST", "/register", "", credentialsBody("bob")), 201)
 
-	readAccount := func(login string) account {
+	readAccount := func(login string) domain.Account {
 		t.Helper()
-		data, err := os.ReadFile(filepath.Join(dir, "accounts", diskID(login)))
+		data, err := os.ReadFile(filepath.Join(dir, "accounts", fmt.Sprintf("%x", sha256.Sum256([]byte(login)))))
 		if err != nil || bytes.Contains(data, []byte("tестовый-password")) {
 			t.Fatalf("account record for %q is missing or exposes the password (%v)", login, err)
 		}
-		var a account
+		var a domain.Account
 		if err := json.Unmarshal(data, &a); err != nil {
 			t.Fatal(err)
 		}
@@ -145,6 +170,22 @@ func TestAccountRecordsAndConcurrentRegistration(t *testing.T) {
 type interruptedReader struct{}
 
 func (interruptedReader) Read([]byte) (int, error) { return 0, errors.New("connection interrupted") }
+
+func TestDuplicateUploadRejectedBeforeCopy(t *testing.T) {
+	api := openAPI(t, t.TempDir())
+	token := api.register(t, "alice")
+	const route = "/file?path=/demo"
+	status(t, api.call("PUT", route, token, strings.NewReader("first")), 201)
+
+	repeat := strings.NewReader("second")
+	status(t, api.call("PUT", route, token, repeat), 409)
+	if repeat.Len() != len("second") {
+		t.Error("сервер прочитал тело повторной загрузки")
+	}
+	if got := api.call("GET", route, token, nil).Body.String(); got != "first" {
+		t.Errorf("исходный файл изменился: %q", got)
+	}
+}
 
 func TestUploadsPublishOnlyCompleteFiles(t *testing.T) {
 	api := openAPI(t, t.TempDir())
@@ -179,28 +220,51 @@ func TestUploadsPublishOnlyCompleteFiles(t *testing.T) {
 func TestIncompleteAccountIsAStorageError(t *testing.T) {
 	dir := t.TempDir()
 	api := openAPI(t, dir)
-	filename := filepath.Join(dir, "accounts", diskID("alice"))
+	filename := filepath.Join(dir, "accounts", fmt.Sprintf("%x", sha256.Sum256([]byte("alice"))))
 	if err := os.WriteFile(filename, []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	status(t, api.call("POST", "/login", "", credentialsBody("alice")), http.StatusInternalServerError)
 }
 
-func TestFilePathAndSizeAtTheHTTPBoundary(t *testing.T) {
+func TestFilePathAtTheHTTPBoundary(t *testing.T) {
 	api := openAPI(t, t.TempDir())
 	token := api.register(t, "alice")
 	for _, method := range []string{"PUT", "GET", "DELETE"} {
 		status(t, api.call(method, "/file?path=/a&path=/b", token, nil), 400)
 		status(t, api.call(method, "/file?path=relative", token, nil), 400)
 	}
-	req := httptest.NewRequest("PUT", "/file?path=/large", nil)
-	req.ContentLength = maxUploadBytes + 1
-	req.Header.Set("Authorization", "Bearer "+token)
-	res := httptest.NewRecorder()
-	api.handler.ServeHTTP(res, req)
-	status(t, res, 413)
-	status(t, api.call("GET", "/file?path=/large", token, nil), 404)
+}
 
+func TestOversizedUploadChecksOwnerAndPathFirst(t *testing.T) {
+	api := openAPI(t, t.TempDir())
+	token := api.register(t, "alice")
+	for _, tc := range []struct {
+		name, token, path string
+		status            int
+	}{
+		{"expired-session", "expired", "/large", 401},
+		{"invalid-path", token, "relative", 400},
+		{"oversized", token, "/large", 413},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest("PUT", "/file?path="+tc.path, interruptedReader{})
+			req.ContentLength = protocol.MaxUploadBytes + 1
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			res := httptest.NewRecorder()
+			api.handler.ServeHTTP(res, req)
+			status(t, res, tc.status)
+			if tc.status == 401 && res.Header().Get("WWW-Authenticate") != "Bearer" {
+				t.Fatal("в ответе нет схемы авторизации")
+			}
+		})
+	}
+	status(t, api.call("GET", "/file?path=/large", token, nil), 404)
+}
+
+func TestHeadReturnsSizeWithoutBody(t *testing.T) {
+	api := openAPI(t, t.TempDir())
+	token := api.register(t, "alice")
 	status(t, api.call("PUT", "/file?path=/test", token, strings.NewReader("1234")), 201)
 	head := api.call("HEAD", "/file?path=/test", token, nil)
 	status(t, head, 200)

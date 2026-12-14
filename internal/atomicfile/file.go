@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 )
 
-// WriteNew publishes a complete file only if the path is still free.
+// публикуем файл целиком, только если имя всё ещё свободно
 func WriteNew(path string, write func(io.Writer) error) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".pending-*")
 	if err != nil {
