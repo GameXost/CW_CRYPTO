@@ -12,7 +12,7 @@ import (
 	"cryp/coursework/client"
 )
 
-func testAPI(t *testing.T, handler http.HandlerFunc) *client.API {
+func testAPI(t testing.TB, handler http.HandlerFunc) *client.API {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)

@@ -15,7 +15,7 @@ import (
 	"cryp/coursework/server"
 )
 
-func accountToken(t *testing.T, api *client.API, login string) string {
+func accountToken(t testing.TB, api *client.API, login string) string {
 	t.Helper()
 	const password = "long demo password"
 	if err := api.Register(t.Context(), login, password); err != nil {
