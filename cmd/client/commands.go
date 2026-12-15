@@ -10,34 +10,43 @@ import (
 	"cryp/coursework/envelope"
 )
 
-var fileCommands = map[string]func(*shell) error{
-	"list": (*shell).list, "delete": (*shell).remove,
-	"put": (*shell).upload, "get": (*shell).download,
-}
+var errLoginRequired = errors.New("сначала войдите командой login")
 
-func (s *shell) dispatch(command string) error {
+func (s *shell) execute(command string) error {
 	switch command {
+	case "":
+	case "help":
+		fmt.Fprintln(s.output, help)
+	case "wait":
+		s.results(true)
 	case "register", "login":
 		return s.credentials(command)
-	case "keygen":
-		return s.generateKey()
+	case "keygen", "keygen 128":
+		return s.generateKey(128)
+	case "keygen 192":
+		return s.generateKey(192)
+	case "keygen 256":
+		return s.generateKey(256)
+	case "list":
+		return s.authenticated("list", s.list)
+	case "put":
+		return s.upload()
+	case "get":
+		return s.download()
+	case "delete":
+		return s.remove()
+	default:
+		return errors.New("неизвестная команда, список команд — help")
 	}
-	run, found := fileCommands[command]
-	if !found {
-		return fmt.Errorf("неизвестная команда %q, список команд — help", command)
-	}
-	if s.session == nil {
-		return errors.New("сначала войдите командой login")
-	}
-	return run(s)
+	return nil
 }
 
-func (s *shell) generateKey() error {
+func (s *shell) generateKey(bits int) error {
 	fields, err := s.fields("Путь для нового файла ключа")
 	if err != nil {
 		return err
 	}
-	if err := client.GenerateKey(fields[0], 128); err != nil {
+	if err := client.GenerateKey(fields[0], bits); err != nil {
 		return err
 	}
 	fmt.Fprintln(s.output, "Ключ сохранён.")
@@ -45,11 +54,22 @@ func (s *shell) generateKey() error {
 }
 
 func (s *shell) credentials(command string) error {
-	fields, err := s.fields("Логин")
+	if command == "login" {
+		s.session = nil
+	}
+	login, err := s.read("Логин")
 	if err != nil {
 		return err
 	}
-	login := fields[0]
+	if login == "" {
+		// в сценарии следующая строка уже отведена под пароль
+		if !s.interactive {
+			if _, err := s.scanLine(); err != nil {
+				return err
+			}
+		}
+		return errors.New("требуется значение поля «Логин»")
+	}
 	password, err := s.password()
 	if err != nil {
 		return err
@@ -57,97 +77,111 @@ func (s *shell) credentials(command string) error {
 	if password == "" {
 		return errors.New("введите пароль")
 	}
-	ctx := context.Background()
 	if command == "register" {
-		s.launch(command, func() (string, error) {
-			return "Пользователь зарегистрирован.", s.api.Register(ctx, login, password)
-		})
-		return nil
+		s.register(login, password)
+	} else {
+		s.login(login, password)
 	}
-	current := &session{ready: make(chan struct{})}
+	return nil
+}
+
+func (s *shell) register(login, password string) {
+	j := s.start("register")
+	j.registering = login
+	go func() {
+		err := s.api.Register(context.Background(), login, password)
+		j.finish("Пользователь зарегистрирован.", err)
+	}()
+}
+
+func (s *shell) login(login, password string) {
+	var registrations []<-chan struct{}
+	for _, j := range s.pending {
+		if j.registering == login {
+			registrations = append(registrations, j.done)
+		}
+	}
+	j := s.start("login")
+	current := &session{ready: j.done}
+	j.session = current
 	s.session = current
-	s.launch(command, func() (string, error) {
-		current.token, current.err = s.api.Login(ctx, login, password)
-		close(current.ready)
-		return "Вход выполнен.", current.err
-	})
-	return nil
-}
-
-func (s *shell) authenticated(command string, action func(context.Context, string) (string, error)) {
-	current := s.session
-	s.launch(command, func() (string, error) {
-		<-current.ready
-		if current.err != nil {
-			return "", errors.New("вход завершился ошибкой, выполните login повторно")
+	go func() {
+		for _, done := range registrations {
+			<-done
 		}
-		return action(context.Background(), current.token)
-	})
+		current.token, current.err = s.api.Login(context.Background(), login, password)
+		j.finish("Вход выполнен.", current.err)
+	}()
 }
 
-func (s *shell) list() error {
-	s.authenticated("list", func(ctx context.Context, token string) (string, error) {
-		files, err := s.api.List(ctx, token)
-		if err != nil {
-			return "", err
-		}
-		return formatFiles(files), nil
-	})
-	return nil
-}
-
-func formatFiles(files []client.File) string {
+func (s *shell) list(ctx context.Context, token string) (string, error) {
+	files, err := s.api.List(ctx, token)
+	if err != nil {
+		return "", err
+	}
 	if len(files) == 0 {
-		return "Список пуст."
+		return "Список пуст.", nil
 	}
 	var out strings.Builder
 	for _, f := range files {
 		fmt.Fprintf(&out, "\n%q\t%d байт", f.Path, f.Size)
 	}
-	return out.String()
+	return out.String(), nil
+}
+
+func (s *shell) fileFields(labels ...string) ([]string, error) {
+	if s.interactive && s.session == nil {
+		return nil, errLoginRequired
+	}
+	return s.fields(labels...)
 }
 
 func (s *shell) remove() error {
-	fields, err := s.fields("Путь на сервере")
+	fields, err := s.fileFields("Путь на сервере")
 	if err != nil {
 		return err
 	}
-	s.authenticated("delete", func(ctx context.Context, token string) (string, error) {
+	return s.authenticated("delete", func(ctx context.Context, token string) (string, error) {
 		return "Файл удалён.", s.api.Delete(ctx, token, fields[0])
 	})
-	return nil
 }
 
 func (s *shell) upload() error {
-	fields, err := s.fields("Исходный файл", "Путь на сервере", "Шифр (macguffin или serpent)", "Файл ключа")
+	fields, err := s.fileFields("Исходный файл", "Путь на сервере (от /)",
+		"Шифр и режим (macguffin или serpent, по умолчанию ctr, пример serpent cbc)",
+		"Файл ключа (MacGuffin 128 бит, Serpent 128/192/256 бит)")
 	if err != nil {
 		return err
 	}
-	local, remote, algorithm := fields[0], fields[1], strings.ToLower(strings.TrimSpace(fields[2]))
-	s.transfer("put", fields[3], func(ctx context.Context, token string, key []byte) (string, error) {
-		return "Файл зашифрован и загружен.", s.api.Upload(ctx, token, remote, local, algorithm, envelope.ModeCTR, key)
-	})
-	return nil
-}
-
-func (s *shell) download() error {
-	fields, err := s.fields("Путь на сервере", "Путь для нового локального файла", "Файл ключа")
-	if err != nil {
-		return err
+	local, remote, keyPath := fields[0], fields[1], fields[3]
+	selection := strings.Fields(strings.ToLower(fields[2]))
+	if len(selection) < 1 || len(selection) > 2 {
+		return errors.New("укажите шифр и при необходимости режим, например serpent cbc")
 	}
-	remote, local := fields[0], fields[1]
-	s.transfer("get", fields[2], func(ctx context.Context, token string, key []byte) (string, error) {
-		return "Файл скачан и расшифрован.", s.api.Download(ctx, token, remote, local, key)
-	})
-	return nil
-}
-
-func (s *shell) transfer(command, keyPath string, action func(context.Context, string, []byte) (string, error)) {
-	s.authenticated(command, func(ctx context.Context, token string) (string, error) {
+	algorithm, mode := selection[0], envelope.ModeCTR
+	if len(selection) == 2 {
+		mode = selection[1]
+	}
+	return s.authenticated("put", func(ctx context.Context, token string) (string, error) {
 		key, err := client.ReadKey(keyPath)
 		if err != nil {
 			return "", err
 		}
-		return action(ctx, token, key)
+		return "Файл зашифрован и загружен.", s.api.Upload(ctx, token, remote, local, algorithm, mode, key)
+	})
+}
+
+func (s *shell) download() error {
+	fields, err := s.fileFields("Путь на сервере", "Путь для нового локального файла", "Файл ключа")
+	if err != nil {
+		return err
+	}
+	remote, local, keyPath := fields[0], fields[1], fields[2]
+	return s.authenticated("get", func(ctx context.Context, token string) (string, error) {
+		key, err := client.ReadKey(keyPath)
+		if err != nil {
+			return "", err
+		}
+		return "Файл скачан и расшифрован.", s.api.Download(ctx, token, remote, local, key)
 	})
 }

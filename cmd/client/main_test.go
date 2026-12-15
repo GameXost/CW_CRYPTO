@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"cryp/coursework/client"
 )
 
 func TestCommandsKeepLoginSelectedAtSubmission(t *testing.T) {
@@ -28,6 +31,60 @@ func TestCommandsKeepLoginSelectedAtSubmission(t *testing.T) {
 	s.results(true)
 	if !strings.Contains(output.String(), "[1] first: first-token") || !strings.Contains(output.String(), "[2] second: second-token") {
 		t.Fatalf("wrong session in output: %s", output.String())
+	}
+}
+
+func TestLateRejectionKeepsNewSession(t *testing.T) {
+	old := &session{ready: make(chan struct{})}
+	next := &session{ready: make(chan struct{})}
+	s := shell{session: old, output: &strings.Builder{}}
+	err := s.authenticated("list", func(context.Context, string) (string, error) {
+		return "", client.ErrSessionExpired
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.session = next
+	close(old.ready)
+	s.results(true)
+	if s.session != next {
+		t.Fatal("ответ от предыдущей сессии сбросил новый вход")
+	}
+}
+
+func TestRejectionDuringInputStopsNextCommand(t *testing.T) {
+	current := &session{ready: make(chan struct{})}
+	close(current.ready)
+	s := shell{session: current, output: &strings.Builder{}}
+	rejected := s.start("list")
+	rejected.session = current
+	rejected.finish("", client.ErrSessionExpired)
+
+	err := s.authenticated("list", func(context.Context, string) (string, error) {
+		t.Error("отклонённый токен использован повторно")
+		return "", nil
+	})
+	s.results(true)
+	if !errors.Is(err, errLoginRequired) {
+		t.Fatalf("следующая команда после отказа сервера: %v", err)
+	}
+}
+
+func TestCommandWaitingForFailedLoginDoesNotRun(t *testing.T) {
+	current := &session{ready: make(chan struct{})}
+	s := shell{session: current, output: &strings.Builder{}}
+	err := s.authenticated("delete", func(context.Context, string) (string, error) {
+		t.Error("команда запустилась после неудачного входа")
+		return "", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.err = errors.New("неверный пароль")
+	close(current.ready)
+	s.results(true)
+	if !s.failed || s.session != nil {
+		t.Fatal("клиент оставил неудавшийся вход активным")
 	}
 }
 
@@ -93,11 +150,21 @@ func (w *helpNotice) Write(p []byte) (int, error) {
 
 func TestHelpRemainsAvailableWhileTransferRuns(t *testing.T) {
 	output := &helpNotice{shown: make(chan struct{})}
-	s := shell{scanner: bufio.NewScanner(strings.NewReader("help\nexit\n")), output: output}
+	ready := make(chan struct{})
+	close(ready)
+	s := shell{scanner: bufio.NewScanner(strings.NewReader("help\nexit\n")), output: output, session: &session{ready: ready}}
 	release := make(chan struct{})
-	s.launch("transfer", func() (string, error) { <-release; return "готово", nil })
 	done := make(chan struct{})
-	go func() { s.run(); close(done) }()
+	go func() {
+		defer close(done)
+		if err := s.authenticated("transfer", func(context.Context, string) (string, error) {
+			<-release
+			return "готово", nil
+		}); err != nil {
+			t.Error(err)
+		}
+		s.run()
+	}()
 	select {
 	case <-output.shown:
 	case <-time.After(3 * time.Second):

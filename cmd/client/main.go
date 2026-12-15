@@ -38,7 +38,8 @@ func runClient(address string, input *os.File, output, diagnostics io.Writer) in
 
 const help = `register  зарегистрироваться
 login     войти
-keygen    создать локальный файл с ключом
+keygen    создать локальный ключ на 128 бит для любого шифра
+          для Serpent также доступны keygen 192 и keygen 256
 put       зашифровать и отправить файл
 get       скачать и расшифровать файл
 list      показать свои файлы и их размеры
@@ -47,8 +48,11 @@ wait      дождаться фоновых запросов и вывести �
 help      показать команды
 exit      дождаться запросов и выйти
 
-Вводите каждый аргумент на отдельной строке. Пути с пробелами вводятся без кавычек.
-Для последовательных операций, например put и get одного файла, используйте wait.`
+После команды вводите каждое запрошенное поле с новой строки. Пути с пробелами вводятся без кавычек.
+В put выберите macguffin или serpent и режим ctr, cbc, pcbc, cfb или ofb. Например, serpent cbc.
+По умолчанию используется ctr. Команда get определяет шифр и режим по заголовку файла.
+Путь на сервере начинается с /, например /docs/report.pdf. Для get нужен новый локальный файл.
+Вход дождётся регистрации того же логина. После put и delete введите wait перед проверкой результата.`
 
 type shell struct {
 	api         *client.API
@@ -60,20 +64,6 @@ type shell struct {
 	session     *session
 	pending     []*job
 	nextID      int
-}
-
-type session struct {
-	ready chan struct{}
-	token string
-	err   error
-}
-
-type job struct {
-	id      int
-	name    string
-	done    chan struct{}
-	message string
-	err     error
 }
 
 func (s *shell) run() {
@@ -90,32 +80,18 @@ func (s *shell) run() {
 			}
 			return
 		}
-		if !s.execute(strings.ToLower(strings.TrimSpace(command))) {
+		command = strings.ToLower(strings.Join(strings.Fields(command), " "))
+		if command == "exit" {
 			return
 		}
-	}
-}
-
-func (s *shell) execute(command string) bool {
-	switch command {
-	case "exit":
-		return false
-	case "":
-	case "help":
-		fmt.Fprintln(s.output, help)
-	case "wait":
-		s.results(true)
-	default:
-		err := s.dispatch(command)
-		if errors.Is(err, io.EOF) {
-			s.report(errors.New("ввод завершён до последнего аргумента команды"))
-			return false
-		}
-		if err != nil {
+		if err := s.execute(command); err != nil {
+			if errors.Is(err, io.EOF) {
+				s.report(errors.New("ввод завершён до последнего аргумента команды"))
+				return
+			}
 			s.report(err)
 		}
 	}
-	return true
 }
 
 func (s *shell) read(label string) (string, error) {
@@ -154,54 +130,24 @@ func (s *shell) password() (string, error) {
 
 func (s *shell) fields(labels ...string) ([]string, error) {
 	values := make([]string, len(labels))
+	var missing error
 	for i, label := range labels {
 		value, err := s.read(label)
 		if err != nil {
 			return nil, err
 		}
-		if value == "" {
-			return nil, fmt.Errorf("требуется значение поля «%s»", label)
+		if value == "" && missing == nil {
+			missing = fmt.Errorf("требуется значение поля «%s»", label)
+			if s.interactive {
+				return nil, missing
+			}
 		}
 		values[i] = value
 	}
-	return values, nil
+	return values, missing
 }
 
 func (s *shell) report(err error) {
 	s.failed = true
 	fmt.Fprintf(s.output, "Ошибка: %v\n", err)
-}
-
-func (s *shell) launch(name string, run func() (string, error)) {
-	s.nextID++
-	j := &job{id: s.nextID, name: name, done: make(chan struct{})}
-	s.pending = append(s.pending, j)
-	fmt.Fprintf(s.output, "[%d] %s запущена\n", j.id, j.name)
-	go func() {
-		j.message, j.err = run()
-		close(j.done)
-	}()
-}
-
-func (s *shell) results(wait bool) {
-	pending := s.pending[:0]
-	for _, job := range s.pending {
-		if wait {
-			<-job.done
-		} else {
-			select {
-			case <-job.done:
-			default:
-				pending = append(pending, job)
-				continue
-			}
-		}
-		if job.err != nil {
-			s.report(fmt.Errorf("[%d] %s: %w", job.id, job.name, job.err))
-		} else {
-			fmt.Fprintf(s.output, "[%d] %s: %s\n", job.id, job.name, job.message)
-		}
-	}
-	clear(s.pending[len(pending):])
-	s.pending = pending
 }
