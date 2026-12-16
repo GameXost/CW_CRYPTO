@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Файловое хранилище</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+  <section id="auth">
+    <form id="credentials" autocomplete="off">
+      <fieldset>
+        <div class="modes" role="group" aria-label="Учётная запись">
+          <button type="button" id="signIn" aria-pressed="true">Вход</button>
+          <button type="button" id="switchAuth" aria-pressed="false">Регистрация</button>
+        </div>
+        <label for="login">Логин</label>
+        <input id="login" required autofocus autocomplete="off" autocapitalize="off" spellcheck="false">
+        <label for="password">Пароль</label>
+        <div class="password">
+          <input id="password" type="password" required autocomplete="off">
+          <button type="button" id="reveal" aria-label="Показать пароль" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
+        <p id="authError" class="error" role="alert" hidden></p>
+        <button class="primary" id="enter">Войти</button>
+      </fieldset>
+      <div class="server"><span></span></div>
+    </form>
+  </section>
+
+  <main id="drive" hidden>
+    <header>
+      <button id="drop" class="primary">Загрузить файл…</button>
+      <button id="reload">Обновить</button>
+      <bdi id="username"></bdi>
+      <button id="exit">Выйти</button>
+    </header>
+    <div id="list">
+      <table aria-label="Мои файлы">
+        <thead>
+          <tr><th>Путь на сервере</th><th class="size">Размер, байт</th><th class="buttons">Действия</th></tr>
+        </thead>
+        <tbody id="files"></tbody>
+      </table>
+      <div id="empty" hidden>
+        <p>Файлов пока нет</p>
+        <p id="dropHint">Перетащите файл в окно или нажмите «Загрузить файл».</p>
+      </div>
+    </div>
+    <div id="activity" role="status" hidden></div>
+    <div id="notice" role="status" hidden></div>
+    <footer>
+      <span>Файлов: <span id="count">0</span></span>
+      <div class="server"><span></span></div>
+    </footer>
+  </main>
+
+  <template id="fileRow">
+    <tr class="item">
+      <td><bdi></bdi></td>
+      <td class="size"></td>
+      <td class="buttons">
+        <button class="link get">Скачать</button>
+        <button class="link remove">Удалить</button>
+      </td>
+    </tr>
+  </template>
+
+  <dialog aria-labelledby="title">
+    <form id="operation">
+      <h2 id="title"></h2>
+      <bdi id="chosen"></bdi>
+      <fieldset>
+        <div id="options">
+          <label for="remote">Путь на сервере</label>
+          <input id="remote" required spellcheck="false" placeholder="/docs/Отчёт.pdf">
+          <div class="row">
+            <label>Шифр
+              <select id="cipher"><option value="serpent">Serpent</option><option value="macguffin">MacGuffin</option></select>
+            </label>
+            <label>Режим
+              <select id="mode"><option>CTR</option><option>CBC</option><option>PCBC</option><option>CFB</option><option>OFB</option></select>
+            </label>
+          </div>
+        </div>
+        <div id="keyArea">
+          <div class="row keyTitle"><span>Файл ключа</span><button type="button" class="link" id="newKey">Создать ключ</button></div>
+          <button type="button" id="chooseKey"><bdi>Выбрать файл…</bdi><span hidden>Выбрать…</span></button>
+          <div class="row" id="generate" hidden>
+            <select id="bits" aria-label="Длина ключа"><option value="128">128 бит</option><option value="192">192 бита</option><option value="256">256 бит</option></select>
+            <button type="button" id="writeKey">Сохранить ключ…</button>
+          </div>
+        </div>
+        <p id="hint"></p>
+        <p id="opError" class="error" role="alert" hidden></p>
+        <div class="row actions">
+          <button type="button" id="cancel">Отмена</button>
+          <button id="submit" class="primary"></button>
+        </div>
+      </fieldset>
+    </form>
+  </dialog>
+</body>
+</html>
