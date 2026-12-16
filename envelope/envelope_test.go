@@ -21,33 +21,6 @@ func encrypt(t *testing.T, plain []byte, algorithm string, key []byte) []byte {
 	return sealed.Bytes()
 }
 
-func TestRoundTrip(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		size int
-	}{
-		{"macguffin", 16}, {"serpent", 16}, {"serpent", 24}, {"serpent", 32},
-	} {
-		key := bytes.Repeat([]byte{0x75}, test.size)
-		for _, length := range []int{0, 1, 7, 8, 9, 15, 16, 17, 32771} {
-			t.Run(fmt.Sprintf("%s-%d/%d", test.name, test.size, length), func(t *testing.T) {
-				plain := bytes.Repeat([]byte{0xde, 0xad, 0x00}, 1+length/3)[:length]
-				sealed := encrypt(t, plain, test.name, key)
-				if len(sealed) != length+envelope.Overhead {
-					t.Fatalf("unexpected envelope length %d", len(sealed))
-				}
-				var result bytes.Buffer
-				if err := envelope.Open(&result, bytes.NewReader(sealed), key); err != nil {
-					t.Fatal(err)
-				}
-				if !bytes.Equal(result.Bytes(), plain) {
-					t.Error("decrypted data differs from plaintext")
-				}
-			})
-		}
-	}
-}
-
 func TestOpenFileFromBeforeModeSelection(t *testing.T) {
 	// контейнер из версии до появления выбора режима
 	const fixture = "4b504631026028db182200ea6cadb1c174b4dcccfb99fd3fdd68860588526d6fc2a3d65a5430d4233a25a75b6421fa1bcf8bb70414bde44abd59069de7a7d3337b9cc1664e4c15fe9612311ce80c4fa95ed8c332"
@@ -105,17 +78,21 @@ func TestRejectsUnauthenticatedFilesBeforeOutput(t *testing.T) {
 }
 
 func TestRejectsInvalidParameters(t *testing.T) {
-	for _, tc := range []struct {
+	tests := []struct {
 		name string
 		size int
 	}{
 		{"macguffin", 32}, {"serpent", 15}, {"serpent", 0}, {"unknown", 16},
-	} {
-		var dst bytes.Buffer
-		err := envelope.Seal(&dst, bytes.NewReader(nil), tc.name, "ctr", make([]byte, tc.size))
-		if err == nil || dst.Len() != 0 {
-			t.Fatalf("algorithm %s and key size %d: err=%v, output=%d", tc.name, tc.size, err, dst.Len())
-		}
+	}
+
+	for _, tc := range tests {
+		t.Run(fmt.Sprintf("%s-%d", tc.name, tc.size), func(t *testing.T) {
+			var dst bytes.Buffer
+			err := envelope.Seal(&dst, bytes.NewReader(nil), tc.name, "ctr", make([]byte, tc.size))
+			if err == nil || dst.Len() != 0 {
+				t.Fatalf("algorithm %s and key size %d: err=%v, output=%d", tc.name, tc.size, err, dst.Len())
+			}
+		})
 	}
 }
 

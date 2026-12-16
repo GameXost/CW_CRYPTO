@@ -167,20 +167,20 @@ func (i *implementation) remove(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *implementation) download(w http.ResponseWriter, r *http.Request) {
-	f, meta, err := i.service.Download(bearerToken(r), filePath(r))
+	file, err := i.service.Download(bearerToken(r), filePath(r))
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	defer f.Close()
+	defer file.Body.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Length", strconv.FormatInt(meta.Size, 10))
+	w.Header().Set("Content-Length", strconv.FormatInt(file.Size, 10))
 	if r.Method == http.MethodHead {
 		return
 	}
-	if _, err := io.CopyN(w, f, meta.Size); err != nil && r.Context().Err() == nil {
+	if _, err := io.CopyN(w, file.Body, file.Size); err != nil && r.Context().Err() == nil {
 		log.Printf("file transfer interrupted: %v", err)
 	}
 }

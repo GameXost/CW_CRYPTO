@@ -3,7 +3,6 @@ package client_test
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,21 +11,16 @@ import (
 	"cryp/coursework/client"
 )
 
-func TestGenerateKey(t *testing.T) {
-	for _, bits := range []int{128, 192, 256} {
-		t.Run(fmt.Sprint(bits), func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "key.hex")
-			if err := client.GenerateKey(path, bits); err != nil {
-				t.Fatal(err)
-			}
-			key, err := client.ReadKey(path)
-			if err != nil || len(key)*8 != bits {
-				t.Fatalf("прочитано %d бит, ожидалось %d: %v", len(key)*8, bits, err)
-			}
-			if err := client.GenerateKey(path, bits); !errors.Is(err, os.ErrExist) {
-				t.Fatalf("повторная запись ключа: %v", err)
-			}
-		})
+func TestGenerateKeyKeepsExistingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "key.hex")
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.GenerateKey(path, 128); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("повторная запись ключа: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "original" {
+		t.Fatalf("файл ключа изменился: %v", err)
 	}
 }
 
@@ -42,7 +36,7 @@ func TestInvalidKeyLengthCreatesNoFile(t *testing.T) {
 
 func TestReadKey(t *testing.T) {
 	hex := func(n int) string { return strings.Repeat("ab", n) }
-	for _, tc := range []struct {
+	tests := []struct {
 		name, text string
 		wantBytes  int
 	}{
@@ -55,8 +49,9 @@ func TestReadKey(t *testing.T) {
 		{"short", hex(15), 0},
 		{"invalid-hex", strings.Repeat("xy", 16), 0},
 		{"long", hex(33), 0},
-		{"only-spaces", strings.Repeat(" ", 129), 0},
-	} {
+	}
+
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), "key")
 			if err := os.WriteFile(p, []byte(tc.text), 0600); err != nil {

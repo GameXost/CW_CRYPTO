@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"cryp/coursework/internal/protocol"
 	"cryp/coursework/server/internal/domain"
@@ -75,11 +75,30 @@ func (api testAPI) register(t *testing.T, name string) string {
 func TestFileRoutesRequireAuthentication(t *testing.T) {
 	api := openAPI(t, t.TempDir())
 	const route = "/file?path=/demo"
-	for _, tc := range []struct{ method, route string }{
+	tests := []struct{ method, route string }{
 		{"GET", "/files"}, {"GET", route}, {"DELETE", route}, {"PUT", route},
-	} {
-		status(t, api.call(tc.method, tc.route, "", nil), 401)
 	}
+
+	for _, tc := range tests {
+		t.Run(tc.method+" "+tc.route, func(t *testing.T) {
+			status(t, api.call(tc.method, tc.route, "", nil), 401)
+		})
+	}
+}
+
+func TestLoginIssuesBearerJWT(t *testing.T) {
+	api := openAPI(t, t.TempDir())
+	login := strings.Repeat("я", 64)
+	token := api.register(t, login)
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		t.Fatal("ожидался подписанный JWT")
+	}
+	status(t, api.call("GET", "/files", token, nil), 200)
+	unsigned := parts[0] + "." + parts[1] + "."
+	status(t, api.call("GET", "/files", unsigned, nil), 401)
+	parts[2] = strings.Repeat("A", len(parts[2]))
+	status(t, api.call("GET", "/files", strings.Join(parts, "."), nil), 401)
 }
 
 func TestFilesBelongToUserAndSurviveRestart(t *testing.T) {
@@ -91,11 +110,17 @@ func TestFilesBelongToUserAndSurviveRestart(t *testing.T) {
 	route := "/file?path=" + url.QueryEscape(filename)
 	payload := []byte{0, 1, 42, 0xff, '\n'}
 	status(t, api.call("PUT", route, token, bytes.NewReader(payload)), 201)
-	status(t, api.call("PUT", route, token, strings.NewReader("different")), 409)
 	status(t, api.call("GET", route, other, nil), 404)
 	status(t, api.call("DELETE", route, other, nil), 404)
 	if got := api.call("GET", "/files", other, nil).Body.String(); strings.TrimSpace(got) != "[]" {
 		t.Fatalf("wrong user's list: %s", got)
+	}
+
+	status(t, api.call("PUT", route, other, strings.NewReader("bob")), 201)
+	otherDownload := api.call("GET", route, other, nil)
+	status(t, otherDownload, 200)
+	if otherDownload.Body.String() != "bob" {
+		t.Fatal("второй пользователь получил чужой файл")
 	}
 
 	restarted := openAPI(t, dir)
@@ -167,10 +192,6 @@ func TestEqualPasswordsUseDifferentSalts(t *testing.T) {
 	}
 }
 
-type interruptedReader struct{}
-
-func (interruptedReader) Read([]byte) (int, error) { return 0, errors.New("connection interrupted") }
-
 func TestDuplicateUploadRejectedBeforeCopy(t *testing.T) {
 	api := openAPI(t, t.TempDir())
 	token := api.register(t, "alice")
@@ -191,7 +212,7 @@ func TestUploadsPublishOnlyCompleteFiles(t *testing.T) {
 	api := openAPI(t, t.TempDir())
 	token := api.register(t, "alice")
 	const route = "/file?path=/demo"
-	body := io.MultiReader(strings.NewReader("partial"), interruptedReader{})
+	body := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(io.ErrUnexpectedEOF))
 	status(t, api.call("PUT", route, token, body), 500)
 	status(t, api.call("GET", route, token, nil), 404)
 
@@ -236,20 +257,24 @@ func TestFilePathAtTheHTTPBoundary(t *testing.T) {
 	}
 }
 
-func TestOversizedUploadChecksOwnerAndPathFirst(t *testing.T) {
+func TestUploadSizeLimit(t *testing.T) {
 	api := openAPI(t, t.TempDir())
 	token := api.register(t, "alice")
-	for _, tc := range []struct {
+	tests := []struct {
 		name, token, path string
+		size              int64
 		status            int
 	}{
-		{"expired-session", "expired", "/large", 401},
-		{"invalid-path", token, "relative", 400},
-		{"oversized", token, "/large", 413},
-	} {
+		{"expired-session", "expired", "/large", protocol.MaxUploadBytes + 1, 401},
+		{"invalid-path", token, "relative", protocol.MaxUploadBytes + 1, 400},
+		{"oversized", token, "/large", protocol.MaxUploadBytes + 1, 413},
+		{"interrupted at limit", token, "/large", protocol.MaxUploadBytes, 500},
+	}
+
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest("PUT", "/file?path="+tc.path, interruptedReader{})
-			req.ContentLength = protocol.MaxUploadBytes + 1
+			req := httptest.NewRequest("PUT", "/file?path="+tc.path, iotest.ErrReader(io.ErrUnexpectedEOF))
+			req.ContentLength = tc.size
 			req.Header.Set("Authorization", "Bearer "+tc.token)
 			res := httptest.NewRecorder()
 			api.handler.ServeHTTP(res, req)

@@ -3,6 +3,7 @@ package ciphers_test
 import (
 	"bytes"
 	"encoding/hex"
+	"fmt"
 	"testing"
 
 	"cryp/coursework/ciphers"
@@ -50,16 +51,20 @@ func TestKnownAnswers(t *testing.T) {
 }
 
 func TestRejectUnsupportedCipherAndKeyLengths(t *testing.T) {
-	for _, tc := range []struct {
+	tests := []struct {
 		name   string
 		length int
 	}{
 		{"typo", 16}, {"macguffin", 0}, {"macguffin", 15}, {"macguffin", 17},
 		{"serpent", 15}, {"serpent", 17}, {"serpent", 23}, {"serpent", 25}, {"serpent", 31}, {"serpent", 33},
-	} {
-		block, err := ciphers.New(tc.name, make([]byte, tc.length))
-		if err == nil || block != nil {
-			t.Errorf("%s accepted invalid %d-byte key", tc.name, tc.length)
-		}
+	}
+
+	for _, tc := range tests {
+		t.Run(fmt.Sprintf("%s-%d", tc.name, tc.length), func(t *testing.T) {
+			block, err := ciphers.New(tc.name, make([]byte, tc.length))
+			if err == nil || block != nil {
+				t.Errorf("%s accepted invalid %d-byte key", tc.name, tc.length)
+			}
+		})
 	}
 }

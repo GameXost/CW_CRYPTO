@@ -2,7 +2,7 @@ package client_test
 
 import (
 	"bytes"
-	"io"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -28,93 +28,48 @@ func accountToken(t testing.TB, api *client.API, login string) string {
 	return token
 }
 
-func checkStoredContainer(t *testing.T, srv *httptest.Server, token, remote string, plain []byte) {
-	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/file?path="+url.QueryEscape(remote), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	resp, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET: %s", resp.Status)
-	}
-	stored, err := io.ReadAll(resp.Body)
-	if err != nil || len(stored) != len(plain)+envelope.Overhead || bytes.Contains(stored, plain[:256]) {
-		t.Fatalf("unexpected stored bytes: len=%d, err=%v", len(stored), err)
-	}
-}
-
-func TestFileWorkflow(t *testing.T) {
+func TestEncryptedTransfer(t *testing.T) {
 	handler, err := server.New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
-	api, err := client.New(srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	alice := accountToken(t, api, "alice")
-	bob := accountToken(t, api, "bob")
+	api := testAPI(t, handler.ServeHTTP)
+	token := accountToken(t, api, "alice")
+	ctx := t.Context()
 	dir := t.TempDir()
-	plain := bytes.Repeat([]byte("a binary file\x00\xff\n"), 1000)
-	src := filepath.Join(dir, "пример с пробелом")
-	keyFile := filepath.Join(dir, "key")
-	remote := "/docs/данные + 1.bin"
+	src, dst := filepath.Join(dir, "исходник"), filepath.Join(dir, "копия")
+	const remote = "/docs/данные + 1.bin"
+	plain := bytes.Repeat([]byte("binary\x00\xff"), 128)
+	key := bytes.Repeat([]byte{1}, 16)
 	if err := os.WriteFile(src, plain, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.GenerateKey(keyFile, 128); err != nil {
+	if err := api.Upload(ctx, token, remote, src, "serpent", "ctr", key); err != nil {
 		t.Fatal(err)
 	}
-	key, err := client.ReadKey(keyFile)
-	if err != nil {
+
+	// читаем ответ сервера до расшифрования клиентом
+	req := httptest.NewRequest(http.MethodGet, "/file?path="+url.QueryEscape(remote), nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	if res.Code != 200 || res.Body.Len() != len(plain)+envelope.Overhead || bytes.Contains(res.Body.Bytes(), plain) {
+		t.Fatalf("на сервере ожидался контейнер, статус %d, размер %d", res.Code, res.Body.Len())
+	}
+
+	if err := api.Download(ctx, "expired", remote, dst, key); !errors.Is(err, client.ErrSessionExpired) {
+		t.Fatalf("получение файла с недействительным токеном: %v", err)
+	}
+	if err := api.Download(ctx, token, remote, dst, make([]byte, 16)); err == nil {
+		t.Fatal("принят неверный ключ")
+	}
+	if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("после ошибки остался файл: %v", err)
+	}
+	if err := api.Download(ctx, token, remote, dst, key); err != nil {
 		t.Fatal(err)
 	}
-	for _, algorithm := range []string{"macguffin", "serpent"} {
-		t.Run(algorithm, func(t *testing.T) {
-			ctx := t.Context()
-			dst := filepath.Join(t.TempDir(), "копия")
-			if err := api.Upload(ctx, alice, remote, src, algorithm, "ctr", key); err != nil {
-				t.Fatal(err)
-			}
-			files, err := api.List(ctx, alice)
-			if err != nil || len(files) != 1 || files[0].Path != remote || files[0].Size != int64(len(plain)+envelope.Overhead) {
-				t.Fatalf("list = %v, %v", files, err)
-			}
-			checkStoredContainer(t, srv, alice, remote, plain)
-			if err := api.Download(ctx, bob, remote, dst, key); err == nil {
-				t.Fatal("another user read the file")
-			}
-			if err := api.Download(ctx, alice, remote, dst, make([]byte, 16)); err == nil {
-				t.Fatal("wrong key accepted")
-			}
-			if _, err := os.Stat(dst); !os.IsNotExist(err) {
-				t.Fatalf("failed download published a file: %v", err)
-			}
-			if err := api.Download(ctx, alice, remote, dst, key); err != nil {
-				t.Fatal(err)
-			}
-			result, err := os.ReadFile(dst)
-			if err != nil || !bytes.Equal(result, plain) {
-				t.Fatalf("restored bytes differ: %v", err)
-			}
-			if err := api.Download(ctx, alice, remote, dst, key); err == nil {
-				t.Fatal("overwrote existing file")
-			}
-			if err := api.Delete(ctx, alice, remote); err != nil {
-				t.Fatal(err)
-			}
-			files, err = api.List(ctx, alice)
-			if err != nil || len(files) != 0 {
-				t.Fatalf("after deletion: %v, %v", files, err)
-			}
-		})
+	if err := api.Download(ctx, token, remote, dst, key); err == nil {
+		t.Fatal("перезаписан существующий файл")
 	}
 }

@@ -30,19 +30,23 @@ func (s *Store) Put(login, name string, src io.Reader) error {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	return atomicfile.WriteNew(filename, func(dst io.Writer) error {
+	err := atomicfile.WriteNew(filename, func(dst io.Writer) error {
 		if _, err := io.WriteString(dst, name+"\n"); err != nil {
 			return err
 		}
 		_, err := io.Copy(dst, src)
 		return err
 	})
+	if err == nil {
+		s.invalidate(dir)
+	}
+	return err
 }
 
-func (s *Store) Open(login, name string) (io.ReadCloser, domain.File, error) {
+func (s *Store) Open(login, name string) (*domain.OpenedFile, error) {
 	f, err := os.Open(filepath.Join(s.dir(login), diskID(name)))
 	if err != nil {
-		return nil, domain.File{}, err
+		return nil, err
 	}
 	meta, err := readMetadata(f, bufio.NewReaderSize(f, domain.MaxPathBytes+1))
 	if err == nil {
@@ -50,9 +54,9 @@ func (s *Store) Open(login, name string) (io.ReadCloser, domain.File, error) {
 	}
 	if err != nil {
 		f.Close()
-		return nil, domain.File{}, err
+		return nil, err
 	}
-	return f, meta, nil
+	return &domain.OpenedFile{Body: f, Size: meta.Size}, nil
 }
 
 func readMetadata(f *os.File, reader *bufio.Reader) (domain.File, error) {
@@ -71,8 +75,7 @@ func readMetadata(f *os.File, reader *bufio.Reader) (domain.File, error) {
 	return domain.File{Path: name, Size: stat.Size() - int64(len(line))}, nil
 }
 
-func (s *Store) List(login string) ([]domain.File, error) {
-	dir := s.dir(login)
+func scanFiles(dir string) ([]domain.File, error) {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return []domain.File{}, nil
@@ -106,5 +109,10 @@ func (s *Store) List(login string) ([]domain.File, error) {
 }
 
 func (s *Store) Remove(login, name string) error {
-	return os.Remove(filepath.Join(s.dir(login), diskID(name)))
+	dir := s.dir(login)
+	if err := os.Remove(filepath.Join(dir, diskID(name))); err != nil {
+		return err
+	}
+	s.invalidate(dir)
+	return nil
 }

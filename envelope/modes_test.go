@@ -5,51 +5,52 @@ import (
 	"crypto/des"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"testing"
 	"testing/iotest"
 )
 
 func TestFileModesHandlePartialAndAlignedBlocks(t *testing.T) {
-	key := make([]byte, 16)
-	for _, algorithm := range []struct {
-		name  string
-		block int
-	}{{"macguffin", 8}, {"serpent", 16}} {
-		for _, mode := range []struct {
-			name   string
-			padded bool
-		}{{ModeCTR, false}, {ModeOFB, false}, {ModeCFB, false}, {ModeCBC, true}, {ModePCBC, true}} {
-			for _, size := range []int{0, 1, algorithm.block, algorithm.block + 3, 4099} {
-				t.Run(fmt.Sprintf("%s/%s/%d", algorithm.name, mode.name, size), func(t *testing.T) {
-					plain := bytes.Repeat([]byte{0x00, 0xff, 0x01}, size/3+1)[:size]
-					var sealed bytes.Buffer
-					input := iotest.OneByteReader(bytes.NewReader(plain))
-					if err := Seal(&sealed, input, algorithm.name, mode.name, key); err != nil {
-						t.Fatal(err)
-					}
-					wantSize := size + Overhead
-					wantFormat := "KPF1"
-					if mode.name != ModeCTR {
-						wantSize++
-						wantFormat = "KPF2"
-					}
-					if mode.padded {
-						wantSize += algorithm.block - size%algorithm.block
-					}
-					if sealed.Len() != wantSize || !bytes.HasPrefix(sealed.Bytes(), []byte(wantFormat)) {
-						t.Fatalf("size %d, magic %q; want size %d, magic %q", sealed.Len(), sealed.Bytes()[:min(4, sealed.Len())], wantSize, wantFormat)
-					}
-					var opened bytes.Buffer
-					if err := Open(&opened, bytes.NewReader(sealed.Bytes()), key); err != nil {
-						t.Fatal(err)
-					}
-					if !bytes.Equal(opened.Bytes(), plain) {
-						t.Fatal("restored plaintext differs")
-					}
-				})
+	tests := []struct {
+		algorithm, mode string
+		block, keyBytes int
+	}{
+		{"macguffin", ModeCTR, 8, 16},
+		{"macguffin", ModeCBC, 8, 16},
+		{"macguffin", ModePCBC, 8, 16},
+		{"macguffin", ModeOFB, 8, 16},
+		{"macguffin", ModeCFB, 8, 16},
+		{"serpent", ModeCTR, 16, 16},
+		{"serpent", ModeCBC, 16, 24},
+		{"serpent", ModePCBC, 16, 32},
+		{"serpent", ModeOFB, 16, 16},
+		{"serpent", ModeCFB, 16, 16},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.algorithm+"/"+tc.mode, func(t *testing.T) {
+			key := bytes.Repeat([]byte{0x75}, tc.keyBytes)
+			for _, size := range []int{0, 1, tc.block - 1, tc.block, tc.block + 1, 4099} {
+				plain := bytes.Repeat([]byte{0x00, 0xff, 0x01}, size/3+1)[:size]
+				var sealed, opened bytes.Buffer
+				if err := Seal(&sealed, iotest.OneByteReader(bytes.NewReader(plain)), tc.algorithm, tc.mode, key); err != nil {
+					t.Fatalf("длина %d: %v", size, err)
+				}
+				wantSize, format := size+Overhead, "KPF1"
+				if tc.mode != ModeCTR {
+					wantSize++
+					format = "KPF2"
+				}
+				if tc.mode == ModeCBC || tc.mode == ModePCBC {
+					wantSize += tc.block - size%tc.block
+				}
+				if sealed.Len() != wantSize || !bytes.HasPrefix(sealed.Bytes(), []byte(format)) {
+					t.Fatalf("длина %d: ожидался %s на %d байт, получено %d", size, format, wantSize, sealed.Len())
+				}
+				if err := Open(&opened, bytes.NewReader(sealed.Bytes()), key); err != nil || !bytes.Equal(opened.Bytes(), plain) {
+					t.Fatalf("длина %d: исходник не восстановлен: %v", size, err)
+				}
 			}
-		}
+		})
 	}
 }
 
@@ -110,12 +111,14 @@ func TestTransferredModesMatchLabVectors(t *testing.T) {
 	iv := []byte{0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0xcd, 0xef}
 	plain := []byte("Now is the time for all ")
 	// векторы проверяют преобразование полных блоков без набивки
-	for _, test := range []struct{ mode, want string }{
+	tests := []struct{ mode, want string }{
 		{ModeCBC, "e5c7cdde872bf27c43e934008c389c0f683788499a7c05f6"},
 		{ModePCBC, "e5c7cdde872bf27ccb70b78c59494228265f223fc0c655a5"},
 		{ModeCFB, "f3096249c7f46e51a69e839b1a92f78403467133898ea622"},
 		{ModeOFB, "f3096249c7f46e5135f24a242eeb3d3f3d6d5be3255af8c3"},
-	} {
+	}
+
+	for _, test := range tests {
 		t.Run(test.mode, func(t *testing.T) {
 			got := make([]byte, len(plain))
 			if test.mode == ModeCBC || test.mode == ModePCBC {

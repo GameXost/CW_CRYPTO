@@ -18,33 +18,26 @@ func (a *API) Upload(ctx context.Context, token, remote, local, algorithm, mode 
 	if err := ciphers.CheckKeySize(algorithm, len(key)); err != nil {
 		return err
 	}
-	src, err := os.Open(local)
+	src, err := openInput(local)
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	info, err := src.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return errors.New("выберите обычный файл")
-	}
 	maxSize, err := envelope.MaxPlaintextSize(algorithm, mode, protocol.MaxUploadBytes)
 	if err != nil {
 		return err
 	}
-	if info.Size() > maxSize {
+	if src.info.Size() > maxSize {
 		return fmt.Errorf("слишком большой файл для %s %s: максимум %d байт", algorithm, mode, maxSize)
 	}
 
 	reader, writer := io.Pipe()
 	finished := make(chan error)
 	go func() {
-		input := &io.LimitedReader{R: src, N: info.Size()}
+		input := &io.LimitedReader{R: src, N: src.info.Size()}
 		err := envelope.Seal(writer, input, algorithm, mode, key)
 		if err == nil {
-			err = checkSource(src, info, input.N)
+			err = src.checkSource(input.N)
 		}
 		writer.CloseWithError(err)
 		finished <- err
@@ -59,19 +52,7 @@ func (a *API) Upload(ctx context.Context, token, remote, local, algorithm, mode 
 	return sealErr
 }
 
-var errSourceChanged = errors.New("исходный файл изменился во время загрузки, повторите отправку")
 var errDownloadTooLarge = errors.New("размер файла на сервере превышает 1 ГиБ")
-
-func checkSource(src *os.File, before os.FileInfo, unread int64) error {
-	after, err := src.Stat()
-	if err != nil {
-		return err
-	}
-	if unread != 0 || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
-		return errSourceChanged
-	}
-	return nil
-}
 
 func (a *API) Download(ctx context.Context, token, remote, local string, key []byte) error {
 	if _, err := os.Lstat(local); err == nil {

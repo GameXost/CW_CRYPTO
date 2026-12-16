@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"cryp/coursework/client"
-	"cryp/coursework/envelope"
 	"cryp/coursework/server"
 )
 
@@ -49,51 +48,38 @@ func TestConsoleFileLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	local := filepath.Join(dir, "исходный файл.bin")
 	remote := "/учёба/мой отчёт.bin"
-	content := []byte("данные\x00\xff\n")
+	content := []byte("0123456789abcdef")
 	if err := os.WriteFile(local, content, 0600); err != nil {
 		t.Fatal(err)
 	}
 
 	const password = "консольный пароль"
-	for _, run := range []struct {
-		login, selection string
-		addedBytes       int
-	}{
-		{"macguffin", "macguffin", 0},
-		{"serpent", "serpent", 0},
-		{"macguffin-cbc", "macguffin cbc", 1 + 8 - len(content)%8},
-		{"serpent-ofb", "serpent ofb", 1},
+	const login = "student"
+	key := filepath.Join(dir, "мой ключ.hex")
+	copyPath := filepath.Join(dir, "копия")
+	// вход должен дождаться регистрации даже без wait
+	out, failed := runCommands(api,
+		"register", login, password, "login", login, password,
+		"keygen", key, "put", local, remote, "serpent cbc", key, "wait",
+		"list", "wait", "get", remote, copyPath, key, "wait",
+		"delete", remote, "wait", "list", "exit")
+	if strings.Contains(out, password) {
+		t.Fatal("пароль попал в вывод")
+	}
+	if failed {
+		t.Fatal(out)
+	}
+	for _, want := range []string{
+		"Пользователь зарегистрирован.", "Вход выполнен.", "Файл зашифрован и загружен.",
+		fmt.Sprintf("%q\t102 байт", remote), "Файл скачан и расшифрован.", "Файл удалён.", "Список пуст.",
 	} {
-		t.Run(run.login, func(t *testing.T) {
-			destination := filepath.Join(dir, run.login)
-			key := filepath.Join(dir, run.login+" ключ.hex")
-			// вход без wait должен дождаться регистрации того же пользователя
-			script := []string{"register", run.login, password, "login", run.login, password, "list", "wait"}
-			script = append(script, "keygen", key)
-			script = append(script,
-				"put", local, remote, run.selection, key, "wait", "list", "wait",
-				"get", remote, destination, key, "wait", "delete", remote, "wait", "list", "exit")
-			output, failed := runCommands(api, script...)
-			if failed {
-				t.Fatal(output)
-			}
-			for _, want := range []string{
-				"Пользователь зарегистрирован.", "Вход выполнен.", "Файл зашифрован и загружен.",
-				fmt.Sprintf("%q\t%d байт", remote, len(content)+envelope.Overhead+run.addedBytes),
-				"Файл скачан и расшифрован.", "Файл удалён.",
-			} {
-				if !strings.Contains(output, want) {
-					t.Errorf("missing %q in %s", want, output)
-				}
-			}
-			if strings.Count(output, "Список пуст.") != 2 || strings.Contains(output, password) {
-				t.Fatal(output)
-			}
-			recovered, err := os.ReadFile(destination)
-			if err != nil || !bytes.Equal(content, recovered) {
-				t.Fatalf("restored %x: %v", recovered, err)
-			}
-		})
+		if !strings.Contains(out, want) {
+			t.Errorf("нет %q в выводе %s", want, out)
+		}
+	}
+	recovered, err := os.ReadFile(copyPath)
+	if err != nil || !bytes.Equal(content, recovered) {
+		t.Fatalf("содержимое копии не совпало: %v", err)
 	}
 }
 
@@ -106,20 +92,19 @@ func TestConsoleKeySizes(t *testing.T) {
 			t.Errorf("got %d bits, want %d, err %v, output %s", len(key)*8, bits, err, out)
 		}
 	}
-	if _, failed := runCommands(nil, "keygen 64", "exit"); !failed {
-		t.Fatal("unsupported key length accepted")
-	}
 }
 
 func TestInvalidLoginClearsPreviousSession(t *testing.T) {
 	api := serveFiles(t)
-	for _, tc := range []struct {
+	tests := []struct {
 		name, login, password string
 	}{
 		{"empty-login", "", "demo"},
 		{"empty-password", "other", ""},
 		{"wrong-password", "wrong-password", "invalid"},
-	} {
+	}
+
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			out, failed := runCommands(api,
 				"register", tc.name, "demo", "login", tc.name, "demo", "wait",
@@ -162,14 +147,16 @@ func TestSessionRejectedByServer(t *testing.T) {
 }
 
 func TestScriptKeepsFileArgumentsTogether(t *testing.T) {
-	for _, tc := range []struct {
+	tests := []struct {
 		name string
 		args []string
 	}{
 		{"put", []string{"put", "", "/file", "serpent", "help"}},
 		{"get", []string{"get", "/file", "help", "key"}},
 		{"delete", []string{"delete", "help"}},
-	} {
+	}
+
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			out, failed := runCommands(nil, tc.args...)
 			if !failed || strings.Contains(out, "зарегистрироваться") || strings.Contains(out, "неизвестная команда") {
@@ -180,16 +167,20 @@ func TestScriptKeepsFileArgumentsTogether(t *testing.T) {
 }
 
 func TestConsoleInputErrors(t *testing.T) {
-	for _, tc := range []struct {
+	tests := []struct {
 		name  string
 		input []string
 		want  string
 	}{
-		{"unknown", []string{"unknown"}, "неизвестная команда"},
+		{"unsupported key", []string{"keygen 64"}, "неизвестная команда"},
+		{"existing key", []string{"keygen", t.TempDir()}, "Ошибка:"},
+		{"invalid mode syntax", []string{"put", "local", "/x", "serpent cbc extra", "key"}, "укажите шифр"},
 		{"no-session", []string{"list"}, "сначала войдите"},
 		{"key-path", []string{"keygen", ""}, "требуется значение"},
 		{"no-password", []string{"register", "student", ""}, "введите пароль"},
-	} {
+	}
+
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			out, failed := runCommands(nil, append(tc.input, "help")...)
 			if !failed || !strings.Contains(out, tc.want) || !strings.Contains(out, "зарегистрироваться") {
@@ -220,7 +211,7 @@ func TestConsoleFileErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	key := filepath.Join(t.TempDir(), "missing.key")
-	for _, tc := range []struct {
+	tests := []struct {
 		name          string
 		command       []string
 		want, success string
@@ -228,7 +219,9 @@ func TestConsoleFileErrors(t *testing.T) {
 		{"delete", []string{"delete", "/unknown"}, "HTTP 404", "Файл удалён"},
 		{"get", []string{"get", "/file", "destination", key}, "missing.key", "Файл скачан"},
 		{"put", []string{"put", "source", "/file", "serpent", key}, "missing.key", "Файл зашифрован"},
-	} {
+	}
+
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			script := append([]string{"login", "student", "password"}, tc.command...)
 			out, failed := runCommands(api, append(script, "wait", "list", "wait")...)

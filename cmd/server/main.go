@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"cryp/coursework/internal/protocol"
 	"cryp/coursework/server"
 )
 
@@ -38,8 +39,8 @@ func (opts options) configure() (*http.Server, error) {
 		Addr:              opts.addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Minute,
-		WriteTimeout:      30 * time.Minute,
+		ReadTimeout:       protocol.TransferTimeout,
+		WriteTimeout:      protocol.TransferTimeout,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    16 << 10,
 		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12},

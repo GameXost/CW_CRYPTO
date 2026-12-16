@@ -2,6 +2,7 @@ package domain
 
 import (
 	"crypto/sha256"
+	"io"
 	"path"
 	"strings"
 	"unicode"
@@ -24,6 +25,11 @@ func (a Account) Valid() bool {
 
 type File struct {
 	Path string
+	Size int64
+}
+
+type OpenedFile struct {
+	Body io.ReadCloser
 	Size int64
 }
 

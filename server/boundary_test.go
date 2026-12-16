@@ -8,8 +8,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"cryp/coursework/internal/protocol"
 )
 
 type disconnectedResponse struct{ *httptest.ResponseRecorder }
@@ -33,18 +31,6 @@ func TestTokenRequiresBearerScheme(t *testing.T) {
 	res := httptest.NewRecorder()
 	api.handler.ServeHTTP(res, req)
 	status(t, res, 401)
-}
-
-func TestInterruptedUploadAtSizeLimit(t *testing.T) {
-	api := openAPI(t, t.TempDir())
-	token := api.register(t, "alice")
-	req := httptest.NewRequest("PUT", "/file?path=/boundary", interruptedReader{})
-	req.ContentLength = protocol.MaxUploadBytes
-	req.Header.Set("Authorization", "Bearer "+token)
-	res := httptest.NewRecorder()
-	api.handler.ServeHTTP(res, req)
-	status(t, res, 500)
-	status(t, api.call("GET", "/file?path=/boundary", token, nil), 404)
 }
 
 func TestDownloadLogsOnlyUnexpectedInterruptions(t *testing.T) {

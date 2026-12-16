@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"cryp/coursework/internal/atomicfile"
@@ -25,7 +24,7 @@ func GenerateKey(path string, bits int) error {
 }
 
 func ReadKey(path string) ([]byte, error) {
-	file, err := os.Open(path)
+	file, err := openInput(path)
 	if err != nil {
 		return nil, err
 	}

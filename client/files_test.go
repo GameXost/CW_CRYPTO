@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"cryp/coursework/envelope"
 	"cryp/coursework/internal/protocol"
 )
 
@@ -19,6 +20,15 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
+}
+
+func localAPI(t *testing.T) *API {
+	t.Helper()
+	api, err := New("http://localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return api
 }
 
 func TestUploadWaitsForServerBeforeSendingBody(t *testing.T) {
@@ -47,10 +57,7 @@ func TestUploadRejectsChangedSource(t *testing.T) {
 			if err := os.WriteFile(path, make([]byte, 100), 0600); err != nil {
 				t.Fatal(err)
 			}
-			api, err := New("http://localhost")
-			if err != nil {
-				t.Fatal(err)
-			}
+			api := localAPI(t)
 			api.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				defer r.Body.Close()
 				// читаем один байт, чтобы запись заголовка в канал ещё не завершилась
@@ -66,7 +73,7 @@ func TestUploadRejectsChangedSource(t *testing.T) {
 				}
 				return nil, err
 			})
-			err = api.Upload(t.Context(), "token", "/input", path, "serpent", mode, make([]byte, 16))
+			err := api.Upload(t.Context(), "token", "/input", path, "serpent", mode, make([]byte, 16))
 			if !errors.Is(err, errSourceChanged) {
 				t.Fatalf("got %v, want a source change error", err)
 			}
@@ -75,37 +82,37 @@ func TestUploadRejectsChangedSource(t *testing.T) {
 }
 
 func TestCheckSourceDetectsShortReadAndChangedTime(t *testing.T) {
-	f, err := os.CreateTemp(t.TempDir(), "source")
+	path := filepath.Join(t.TempDir(), "source")
+	if err := os.WriteFile(path, []byte("a"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := openInput(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	before, err := f.Stat()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := checkSource(f, before, 1); !errors.Is(err, errSourceChanged) {
+	if err := f.checkSource(1); !errors.Is(err, errSourceChanged) {
 		t.Fatalf("short read: %v", err)
 	}
-	then := before.ModTime().Add(-time.Hour)
+	then := f.info.ModTime().Add(-time.Hour)
 	if err := os.Chtimes(f.Name(), then, then); err != nil {
 		t.Fatal(err)
 	}
-	if err := checkSource(f, before, 0); !errors.Is(err, errSourceChanged) {
+	if err := f.checkSource(0); !errors.Is(err, errSourceChanged) {
 		t.Fatalf("modified timestamp: %v", err)
 	}
 }
 
 func TestUploadChecksBeforeSending(t *testing.T) {
-	api, err := New("http://localhost")
-	if err != nil {
-		t.Fatal(err)
-	}
+	api := localAPI(t)
 	api.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		r.Body.Close()
 		t.Error("invalid upload reached HTTP")
 		return nil, errors.New("unexpected HTTP request")
 	})
+	if err := api.Upload(t.Context(), "token", "/x", t.TempDir(), "serpent", "ctr", make([]byte, 16)); err == nil {
+		t.Fatal("принят каталог вместо файла")
+	}
 	f, err := os.CreateTemp(t.TempDir(), "input")
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +121,7 @@ func TestUploadChecksBeforeSending(t *testing.T) {
 	if err := api.Upload(t.Context(), "token", "/x", f.Name(), "macguffin", "ctr", make([]byte, 24)); err == nil {
 		t.Error("MacGuffin accepted a 192-bit key")
 	}
-	if err := f.Truncate(protocol.MaxUploadBytes - 69 + 1); err != nil {
+	if err := f.Truncate(protocol.MaxUploadBytes - int64(envelope.Overhead) + 1); err != nil {
 		t.Fatal(err)
 	}
 	err = api.Upload(t.Context(), "token", "/x", f.Name(), "serpent", "ctr", make([]byte, 16))
@@ -124,15 +131,12 @@ func TestUploadChecksBeforeSending(t *testing.T) {
 }
 
 func TestDownloadRejectsOversizedResponse(t *testing.T) {
-	api, err := New("http://localhost")
-	if err != nil {
-		t.Fatal(err)
-	}
+	api := localAPI(t)
 	api.http.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, ContentLength: protocol.MaxUploadBytes + 1, Body: http.NoBody}, nil
 	})
 	dst := filepath.Join(t.TempDir(), "output")
-	err = api.Download(t.Context(), "token", "/x", dst, make([]byte, 16))
+	err := api.Download(t.Context(), "token", "/x", dst, make([]byte, 16))
 	if !errors.Is(err, errDownloadTooLarge) {
 		t.Fatalf("oversized response: %v", err)
 	}
@@ -141,23 +145,15 @@ func TestDownloadRejectsOversizedResponse(t *testing.T) {
 	}
 }
 
-func TestCancelledUploadReturnsAndLocalErrorsAreReported(t *testing.T) {
-	api, err := New("http://localhost")
-	if err != nil {
-		t.Fatal(err)
-	}
-	folder := t.TempDir()
-	key := make([]byte, 16)
-	if err := api.Upload(t.Context(), "token", "/name", folder, "serpent", "ctr", key); err == nil {
-		t.Fatal("uploaded directory")
-	}
-	local := filepath.Join(folder, "input")
+func TestCancelledUpload(t *testing.T) {
+	api := localAPI(t)
+	local := filepath.Join(t.TempDir(), "input")
 	if err := os.WriteFile(local, []byte("input"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := api.Upload(ctx, "token", "/name", local, "serpent", "ctr", key); !errors.Is(err, context.Canceled) {
+	if err := api.Upload(ctx, "token", "/name", local, "serpent", "ctr", make([]byte, 16)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled upload: %v", err)
 	}
 }

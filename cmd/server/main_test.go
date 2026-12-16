@@ -23,7 +23,7 @@ func TestConfiguredTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if server.ReadHeaderTimeout != 10*time.Second || server.ReadTimeout != 30*time.Minute || server.WriteTimeout != 30*time.Minute || server.IdleTimeout != 2*time.Minute {
+	if server.ReadHeaderTimeout != 10*time.Second || server.ReadTimeout != time.Hour || server.WriteTimeout != time.Hour || server.IdleTimeout != 2*time.Minute {
 		t.Fatal("configured timeouts no longer allow a long file transfer")
 	}
 	if err := opts.serve(server, closedListener{}); !errors.Is(err, net.ErrClosed) {

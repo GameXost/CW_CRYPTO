@@ -32,7 +32,7 @@ func New(address string) (*API, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = 2 * time.Minute
 	return &API{base: base, http: &http.Client{
-		Timeout:       time.Hour,
+		Timeout:       protocol.TransferTimeout,
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil

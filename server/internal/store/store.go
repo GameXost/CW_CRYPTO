@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"cryp/coursework/internal/atomicfile"
 	"cryp/coursework/server/internal/domain"
@@ -16,6 +17,7 @@ import (
 type Store struct {
 	accounts string
 	files    string
+	indexes  sync.Map
 }
 
 func New(root string) (*Store, error) {
